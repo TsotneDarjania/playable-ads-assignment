@@ -1,66 +1,74 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { gsap } from "gsap";
 import { EventEmitter } from "pixi.js";
+import { gsap } from "gsap";
 import { ObjectType, UI_ITEMS } from "../constants/types";
-import { PenManager } from "../world/PenManager";
+import { ASSET_PATHS, TEXTURE_PATHS } from "../constants/assets";
 import { DefaultConfig, SpawnConfig } from "../constants/spawnConfig";
 import { FarmAnimal } from "../world/FarmAnimal";
+import { globalEvents } from "./EventBus";
+import { Farmer } from "../world/Farmer";
+import { Wheat } from "../world/Wheat";
+import { AnimaProgressFill } from "../world/animalProgressFill";
+import { assetCache } from "./ModelLoader";
+import { CameraManager } from "./CameraManager";
+import { Environment } from "../world/Environemnt";
+import { ParticleSystem } from "../world/ParticalSystem";
+import { Fence } from "../world/Fance";
 
 export class Experience {
   public events = new EventEmitter();
 
   private scene!: THREE.Scene;
-  private camera!: THREE.PerspectiveCamera;
   private renderer!: THREE.WebGLRenderer;
-  private loader: GLTFLoader = new GLTFLoader();
-  public controls!: OrbitControls;
-
-  private ambientLight!: THREE.AmbientLight;
-  private sunLight!: THREE.DirectionalLight;
-  private ground: THREE.Group | null = null;
-  private readonly targetFOV = 45;
-
-  private mixers: THREE.AnimationMixer[] = [];
+  private cameraManager!: CameraManager;
+  private environment!: Environment;
+  private particleSystem!: ParticleSystem;
   private clock = new THREE.Clock();
+  private raycaster = new THREE.Raycaster();
 
-  private penManager = new PenManager();
-  private farmItems: FarmAnimal[] = [];
+  public farmItems: FarmAnimal[] = [];
+  private farmer: Farmer | null = null;
+  public fence!: Fence;
+  public wheat!: Wheat;
+  public camera!: THREE.Camera;
 
-  constructor(threeCanvas: HTMLCanvasElement, pixiCanvas: HTMLCanvasElement) {
-    this.init(threeCanvas, pixiCanvas);
+  private arrow: THREE.Group | null = null;
+  private arrowTween: gsap.core.Tween | null = null;
+
+  constructor(threeCanvas: HTMLCanvasElement) {
+    this.init(threeCanvas);
   }
 
-  private async init(threeCanvas: HTMLCanvasElement, pixiCanvas: HTMLCanvasElement) {
+  private async init(threeCanvas: HTMLCanvasElement) {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x87ceeb);
-    this.scene.fog = new THREE.Fog(0x87ceeb, 1, 250);
-
-    this.camera = new THREE.PerspectiveCamera(this.targetFOV, window.innerWidth / window.innerHeight, 0.1, 1000);
-    this.camera.position.set(60, 50, 60);
+    this.cameraManager = new CameraManager(); 
+    this.camera = this.cameraManager.camera;
+    this.environment = new Environment(this.scene);
+    this.particleSystem = new ParticleSystem(this.scene);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: threeCanvas,
       antialias: true,
       powerPreference: "high-performance",
     });
+
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.45;
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-    this.controls = new OrbitControls(this.camera, pixiCanvas);
-    this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.05;
-    this.controls.enabled = false;
-    this.controls.maxPolarAngle = Math.PI / 2.1;
-
-    this.initLights();
-    this.updateCameraFOV();
-
     try {
-      await this.loadGround("/gltf/ground.glb");
+      await assetCache.preloadAllModels(ASSET_PATHS);
+      await assetCache.preloadAllTextures(TEXTURE_PATHS);
+
+      this.environment.loadGround();
+      this.loadFarmer();
+      this.spawnWheat();
+      this.spawnFence();
+      this.createArrow(new THREE.Vector3(10.4, 9, -3));
       this.startCinematicIntro();
     } catch (e) {
       console.error(e);
@@ -68,175 +76,183 @@ export class Experience {
 
     this.animate();
     window.addEventListener("resize", () => this.onResize());
+    window.addEventListener("pointerdown", (e) => this.onPointerDown(e));
+    window.addEventListener("pointermove", (e) => this.onPointerMove(e));
+  }
+
+  public createArrow(position: THREE.Vector3) {
+    if (!this.arrow) {
+      const { scene: model } = assetCache.getModel("arrow");
+      this.arrow = model;
+      this.arrow.scale.set(12, 12, 12);
+      this.arrow.rotateZ(-Math.PI / 2);
+      this.scene.add(this.arrow);
+    }
+
+    this.arrow.position.copy(position);
+    this.arrow.visible = true;
+
+    if (this.arrowTween) this.arrowTween.kill();
+
+    this.arrowTween = gsap.to(this.arrow.position, {
+      y: position.y + 1.5,
+      duration: 0.6,
+      yoyo: true,
+      repeat: -1,
+      ease: "sine.inOut",
+    });
+  }
+
+  public hideArrow() {
+    if (!this.arrow) return;
+    this.arrow.visible = false;
+    this.arrowTween?.kill();
+  }
+
+  public spawnFence() {
+    const config = SpawnConfig[ObjectType.FENCE] || DefaultConfig;
+    const targetPos = config.position?.clone() || new THREE.Vector3(0, 0, 0);
+    this.fence = new Fence(this.scene, targetPos);
+  }
+
+  private loadFarmer() {
+    this.farmer = new Farmer(this.scene);
   }
 
   private startCinematicIntro() {
-    if (!this.ground) return;
-    const box = new THREE.Box3().setFromObject(this.ground);
+    if (!this.environment.ground) return;
+    const box = new THREE.Box3().setFromObject(this.environment.ground);
     const center = box.getCenter(new THREE.Vector3());
-    this.controls.target.copy(center);
 
-    const zoom = window.innerWidth < window.innerHeight ? 32 : 35;
-
-    gsap.to(this.camera.position, {
-      x: center.x,
-      y: zoom * 0.8,
-      z: center.z + zoom,
-      duration: 4,
-      ease: "power2.inOut",
-      onUpdate: () => {
-        this.camera.lookAt(center);
-        this.controls.update();
-      },
-      onComplete: () => {
-        this.controls.enabled = true;
-        this.events.emit("intro-complete");
-      },
+    this.cameraManager.startCinematicIntro(center, () => {
+      globalEvents.emit("intro-complete");
+      this.farmer?.waveHello();
     });
   }
 
-  public async spawnFromObjects(objectName: string) {
-    const targetPos = this.penManager.getSpawnPosition(objectName);
-    if (!targetPos) return;
-
-    const path = `/gltf/${objectName}.glb`;
-    const config = SpawnConfig[objectName] || DefaultConfig;
-
-    const wrapper = new THREE.Group();
-    wrapper.position.copy(targetPos);
-    this.scene.add(wrapper);
-
-    this.loader.load(
-      path,
-      (gltf) => {
-        const model = gltf.scene;
-
-        if (gltf.animations.length > 0) {
-          const mixer = new THREE.AnimationMixer(model);
-          mixer.clipAction(gltf.animations[0]).play();
-          this.mixers.push(mixer);
-        }
-
-        const box = new THREE.Box3().setFromObject(model);
-        const size = new THREE.Vector3();
-        box.getSize(size);
-        const center = box.getCenter(new THREE.Vector3());
-
-        const maxDim = Math.max(size.x, size.y, size.z);
-        const scaleFactor = (config.scale || 1) / (maxDim || 1);
-        model.scale.multiplyScalar(scaleFactor);
-
-        model.position.sub(center.multiplyScalar(scaleFactor));
-        
-        wrapper.add(model);
-
-        wrapper.traverse((c) => {
-          if ((c as THREE.Mesh).isMesh) {
-            c.castShadow = true;
-            c.receiveShadow = true;
-          }
-        });
-
-        config.animation(wrapper);
-
-        if (objectName !== ObjectType.FENCE) {
-          const id = `animal_${Date.now()}_${Math.random()}`;
-          const itemData = UI_ITEMS.find((i) => i.id === objectName);
-          
-          const rewardAmount = itemData ? itemData.price : 20;
-
-          const newItem = new FarmAnimal(id, objectName, wrapper, rewardAmount);
-          this.farmItems.push(newItem);
-        }
-      },
-      undefined,
-      (err) => console.error(err),
-    );
+  public spawnWheat() {
+    const config = SpawnConfig["wheat"] || DefaultConfig;
+    const targetPos = config.position?.clone() || new THREE.Vector3(0, 0, 0);
+    this.wheat = new Wheat(this.scene, targetPos, 25);
   }
+
+  public spawnAnimal(objectName: string) {
+    const config = SpawnConfig[objectName] || DefaultConfig;
+    const targetPos = config.position?.clone() || new THREE.Vector3(0, 0, 0);
+    const { scene: model, animations } = assetCache.getModel(objectName);
+
+    this.particleSystem.createDustParticles(targetPos);
+
+    if (objectName !== ObjectType.FENCE) {
+      const itemData = UI_ITEMS.find((i) => i.id === objectName);
+      const newItem = new FarmAnimal(
+        `anim_${Date.now()}`,
+        objectName,
+        model,
+        targetPos,
+        config,
+        animations,
+        itemData?.price || 25,
+      );
+      this.scene.add(newItem.wrapper);
+      this.farmItems.push(newItem);
+    }
+  }
+
+  public async focusOnObject(objectId: string) {
+    const config = SpawnConfig[objectId];
+    if (!config) return;
+
+    if (config.cameraPos && config.cameraTarget) {
+      this.cameraManager.moveToViewpoint(config.cameraPos, config.cameraTarget);
+    }
+
+    if (config.farmerStandPoint && this.farmer) {
+      await this.farmer.moveToViewpoint(config.farmerStandPoint, config.farmerRotation || 0);
+    }
+  }
+
+  public startWheatWorking() { this.wheat.startWorkingProcess(); }
+  public stopWheatScytheWorking() { this.wheat.stopWorking(); }
 
   public resetItemProgress(id: string) {
     const item = this.farmItems.find((i) => i.id === id);
-    if (item) {
-      item.progressFill.startProgress();
-    }
+    if (item instanceof FarmAnimal) item.startProducing();
   }
 
-  private initLights() {
-    this.ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
-    this.scene.add(this.ambientLight);
-    this.sunLight = new THREE.DirectionalLight(0xffffff, 1.2);
-    this.sunLight.position.set(30, 50, 30);
-    this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.scene.add(this.sunLight);
-  }
-
-  private async loadGround(path: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.loader.load(path, (gltf) => {
-          this.ground = gltf.scene;
-          this.ground.traverse((c) => {
-            if ((c as THREE.Mesh).isMesh) c.receiveShadow = true;
-          });
-          this.scene.add(this.ground);
-          resolve();
-        }, undefined, reject);
-    });
-  }
-
-  private updateCameraFOV() {
-    const aspect = window.innerWidth / window.innerHeight;
-    if (aspect < 1.77) {
-      const vFOV = this.targetFOV * (Math.PI / 180);
-      const hFOV = 2 * Math.atan(Math.tan(vFOV / 2) * 1.77);
-      const newVFOV = 2 * Math.atan(Math.tan(hFOV / 2) / aspect);
-      this.camera.fov = newVFOV * (180 / Math.PI);
-    } else {
-      this.camera.fov = this.targetFOV;
-    }
-    this.camera.updateProjectionMatrix();
+  public moveCameraToPlayPosition() { 
+    this.cameraManager.moveCameraToPlayPosition(); 
   }
 
   private onResize() {
-    this.camera.aspect = window.innerWidth / window.innerHeight;
-    this.updateCameraFOV();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    this.cameraManager.resize(width, height);
+    this.renderer.setSize(width, height);
   }
 
   private animate() {
     requestAnimationFrame(() => this.animate());
     const delta = this.clock.getDelta();
-    this.mixers.forEach((m) => m.update(delta));
-    if (this.controls?.enabled) this.controls.update();
 
-    const uiData: any[] = [];
+    this.farmer?.update(delta);
+    this.cameraManager.update();
+
     this.farmItems.forEach((item) => {
-      const data = item.getUIData(this.camera, window.innerWidth, window.innerHeight);
-      if (data) uiData.push(data);
+      if (item instanceof FarmAnimal) {
+        item.update(delta, this.cameraManager.camera);
+      } else if (typeof (item as any).update === "function") {
+        (item as any).update(this.cameraManager.camera);
+      }
     });
 
-    this.events.emit("sync-world-ui", uiData);
-    this.renderer.render(this.scene, this.camera);
+    this.wheat.update(this.cameraManager.camera);
+    this.renderer.render(this.scene, this.cameraManager.camera);
   }
 
-  public hasSpaceFor(objectName: string): boolean {
-    return this.penManager.hasSpace(objectName);
+  private getIntersects(event: PointerEvent): THREE.Intersection[] {
+    const mouse = new THREE.Vector2(
+      (event.clientX / window.innerWidth) * 2 - 1,
+      -(event.clientY / window.innerHeight) * 2 + 1
+    );
+    this.raycaster.setFromCamera(mouse, this.cameraManager.camera);
+    return this.raycaster.intersectObjects(this.scene.children, true);
   }
 
-  public moveCameraToPlayPosition() {
-    const isMobile = window.innerWidth < 768;
-    const targetPos = isMobile ? { x: 20, y: 20, z: 0 } : { x: 30, y: 25, z: 0 }; 
-    const targetLookAt = isMobile ? { x: 2, y: 4.7, z: -6.5 } : { x: 10.5, y: 4.7, z: -6.5 }; 
+  private processCoinInteraction(intersects: THREE.Intersection[]): boolean {
+    if (intersects.length === 0) return false;
+    const obj = intersects[0].object;
 
-    gsap.to(this.camera.position, {
-      x: targetPos.x, y: targetPos.y, z: targetPos.z,
-      duration: 3, ease: "power2.inOut",
-      onUpdate: () => { this.controls.update(); },
-    });
+    if (obj.userData?.isCoin) {
+      const fill = obj.userData.parentFill as AnimaProgressFill;
+      if (fill?.isCoinReady) {
+        fill.collectCoin(this.cameraManager.camera);
+        return true;
+      }
+    }
+    return false;
+  }
 
-    gsap.to(this.controls.target, {
-      x: targetLookAt.x, y: targetLookAt.y, z: targetLookAt.z,
-      duration: 3, ease: "power2.inOut",
-    });
+  private onPointerMove(event: PointerEvent) {
+    if (!this.cameraManager) return;
+    const intersects = this.getIntersects(event);
+    this.processCoinInteraction(intersects);
+  }
+
+  private onPointerDown(event: PointerEvent) {
+    if (!this.cameraManager) return;
+    const intersects = this.getIntersects(event);
+    if (intersects.length === 0) return;
+
+    if (this.processCoinInteraction(intersects)) return;
+
+    let current: THREE.Object3D | null = intersects[0].object;
+    while (current) {
+      if (current.userData?.parentEntity) {
+        current.userData.parentEntity.handleInteraction();
+        return;
+      }
+      current = current.parent;
+    }
   }
 }

@@ -34,7 +34,7 @@ export class ShopMenuUI extends PIXI.Container {
 
   public showMenu(screenHeight: number) {
     this.visible = true;
-    const targetY = screenHeight - 120 * this.scale.y; 
+    const targetY = screenHeight - 120 * this.scale.y;
 
     this.menuButtons.forEach((btn, i) => {
       gsap.from(btn.scale, {
@@ -59,6 +59,7 @@ export class ShopMenuUI extends PIXI.Container {
       if (!itemData) return;
 
       const canAfford = currentGold >= itemData.price;
+
       btn.setDisabled(!canAfford);
     });
   }
@@ -73,11 +74,9 @@ export class ShopMenuUI extends PIXI.Container {
 
   public resize(width: number, height: number) {
     let scale = 1;
-    if (width < 400)
-      scale = 0.45; 
-    else if (width < 600)
-      scale = 0.55; 
-    else if (width < 800) scale = 0.75; 
+    if (width < 400) scale = 0.45;
+    else if (width < 600) scale = 0.55;
+    else if (width < 800) scale = 0.75;
 
     this.scale.set(scale);
     this.x = (width - this.getLocalBounds().width * scale) / 2;
